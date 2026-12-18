@@ -1,0 +1,142 @@
+name: Amazon Rank Alert
+
+# 수동 테스트는 미리보기 또는 비공개 시험 Issue 1건만 만듭니다.
+# 수집 워크플로에서 호출할 때는 issues: write 권한과 아래 두 입력이 필요합니다.
+# rank_date는 한국시간 기준 목요일, missing_pages는 '["US:1","JP:2"]' 또는 '[]'입니다.
+# 순위 검증이 끝나지 않았거나 드라이브 저장 자체가 실패했으면 빈 목록을 보내지 말고 호출 측에서 오류 처리하세요.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'preview = 미리보기 / test_issue = 실제 시험 Issue 1건 생성'
+        required: true
+        type: choice
+        default: preview
+        options:
+          - preview
+          - test_issue
+  workflow_call:
+    inputs:
+      rank_date:
+        type: string
+        required: true
+        description: '한국시간 목요일 날짜 YYYY-MM-DD'
+      missing_pages:
+        type: string
+        required: true
+        description: '검증에 실패한 국가와 페이지의 JSON 배열'
+
+permissions:
+  issues: write
+
+concurrency:
+  group: amazon-rank-alert-${{ inputs.rank_date || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: 누락된 순위 페이지 확인 및 GitHub 알림
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIVATE: ${{ github.event.repository.private }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          MODE: ${{ inputs.mode }}
+          WAVE: ${{ inputs.rank_date }}
+          MISSING: ${{ inputs.missing_pages }}
+        run: |
+          import os, sys, json, re, subprocess, datetime, hashlib
+
+          # 사이트의 주소는 2번 R 파일의 TARGETS와 page2_url 규칙을 따릅니다.
+          targets = {
+              "US": ("미국", "https://www.amazon.com/gp/bestsellers/books/4366"),
+              "CA": ("캐나다", "https://www.amazon.ca/gp/bestsellers/books/13932641"),
+              "MX": ("멕시코", "https://www.amazon.com.mx/gp/bestsellers/books/9570133011/ref=zg_bs_nav_books_1"),
+              "BR": ("브라질", "https://www.amazon.com.br/gp/bestsellers/books/7842710011"),
+              "GB": ("영국", "https://www.amazon.co.uk/gp/bestsellers/books/274081"),
+              "IE": ("아일랜드", "https://www.amazon.ie/gp/bestsellers/books/94786409031"),
+              "DE": ("독일", "https://www.amazon.de/gp/bestsellers/books/287621"),
+              "FR": ("프랑스", "https://www.amazon.fr/gp/bestsellers/books/301133"),
+              "IT": ("이탈리아", "https://www.amazon.it/gp/bestsellers/books/508784031"),
+              "ES": ("스페인", "https://www.amazon.es/gp/bestsellers/books/902516031"),
+              "NL": ("네덜란드", "https://www.amazon.nl/gp/bestsellers/books/16437522031"),
+              "BE": ("벨기에", "https://www.amazon.com.be/-/en/gp/bestsellers/books/27882919031/ref=zg_bs_nav_books_1"),
+              "SE": ("스웨덴", "https://www.amazon.se/gp/bestsellers/books/20686376031"),
+              "PL": ("폴란드", "https://www.amazon.pl/gp/bestsellers/books/20788874031/ref=zg_bs_nav_books_1"),
+              "JP": ("일본", "https://www.amazon.co.jp/-/en/gp/bestsellers/books/2501045051/ref=zg_bs_unv_books_2_2278488051_2"),
+              "IN": ("인도", "https://www.amazon.in/gp/bestsellers/books/1318104031"),
+              "SG": ("싱가포르", "https://www.amazon.sg/gp/bestsellers/books/6401273051/ref=zg_bs_nav_books_1"),
+              "AU": ("호주", "https://www.amazon.com.au/gp/bestsellers/books/4893847051/ref=zg_bs_nav_books_1"),
+              "AE": ("아랍에미리트", "https://www.amazon.ae/gp/bestsellers/books/12379685031/ref=zg_bs_nav_books_1"),
+              "SA": ("사우디아라비아", "https://www.amazon.sa/-/en/gp/bestsellers/books/16964837031/ref=zg_bs_nav_books_1"),
+              "TR": ("튀르키예", "https://www.amazon.com.tr/gp/bestsellers/books/13808228031/ref=zg_bs_nav_books_1"),
+              "EG": ("이집트", "https://www.amazon.eg/-/en/gp/bestsellers/books/21826601031/ref=zg_bs_nav_books_1"),
+              "ZA": ("남아프리카공화국", "https://www.amazon.co.za/gp/bestsellers/books/28015965031/ref=zg_bs_nav_books_1"),
+          }
+          env = os.environ
+          repo = env["GITHUB_REPOSITORY"]
+          if (env["PRIVATE"].lower() != "true" or repo.split("/")[-1].lower() != "comicdb_amazon"
+                  or env["GITHUB_REF"] != "refs/heads/" + env["DEFAULT_BRANCH"]):
+              sys.exit("비공개 ComicDB_Amazon 저장소의 기본 브랜치에서만 실행하세요.")
+          mode, date = env.get("MODE", ""), env.get("WAVE", "")
+          demo = mode in ("preview", "test_issue")
+          if demo:
+              if env["GITHUB_EVENT_NAME"] != "workflow_dispatch" or date or env.get("MISSING"):
+                  sys.exit("시험은 수동 실행에서만 지원합니다.")
+              items = ["US:1", "JP:2"]
+          else:
+              if mode or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
+                  sys.exit("기준일과 실행 모드를 확인하세요.")
+              if datetime.date.fromisoformat(date).weekday() != 3:
+                  sys.exit("기준일은 목요일이어야 합니다.")
+              items = json.loads(env["MISSING"])
+          if not isinstance(items, list) or not all(
+              isinstance(x, str) and re.fullmatch(r"[A-Z]{2}:[12]", x) and x[:2] in targets for x in items):
+              sys.exit("대상 국가와 페이지 번호를 확인하세요.")
+          def summary(text):
+              with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                  print(text, file=f)
+          if not items:
+              summary("누락된 순위 페이지가 없어 Issue를 만들지 않았습니다.")
+              sys.exit(0)
+          pages = [f"{code}:{pg}" for code in targets for pg in (1, 2) if f"{code}:{pg}" in items]
+          countries = [name for code, (name, _) in targets.items() if any(x[:2] == code for x in pages)]
+          title = "[순위 누락] " + ("[테스트]" if demo else date) + " | " + ", ".join(countries)
+          note = "메일 수신 시험입니다. 실제 수집 결과가 아니며 HTML을 올릴 필요가 없습니다." if demo else (
+              "한국시간 목요일 안에 아래 페이지만 HTML로 저장해 주세요. 마지막 순위까지 보이는지 확인하세요.")
+          lines = ["@" + env["GITHUB_ACTOR"] + " " + note, ""]
+          for item in pages:
+              code, pg = item.split(":")
+              name, url = targets[code]
+              if pg == "2":
+                  url = url.split("?")[0] + "?ie=UTF8&pg=2"
+              span = "1~50위" if pg == "1" else "51~100위"
+              example = "" if demo else "  ·  `" + code + "_" + date.replace("-", "") + "_" + pg + ".html`"
+              lines.append(f"- [{name} {pg}페이지 · {span}]({url})" + example)
+          if not demo:
+              lines += ["", "저장 폴더 `Comic_DB/amazon/check_missing_HTML/`"]
+          summary("### " + title + "\n\n" + "\n".join(lines))
+          if mode == "preview":
+              summary("\n미리보기입니다. 시험 Issue를 만들려면 test_issue를 선택하세요.")
+              sys.exit(0)
+          def gh(*args):
+              return subprocess.run(["gh", *args], check=True, text=True,
+                                    stdout=subprocess.PIPE, timeout=60).stdout.strip()
+          # 동일한 날짜와 동일한 누락 목록으로 재실행했을 때 중복 Issue 생성을 줄입니다.
+          key = ("test-" + env["GITHUB_RUN_ID"] if demo else date + "-" +
+                 hashlib.sha256(",".join(pages).encode()).hexdigest()[:20])
+          marker = "<!-- amazon-rank-" + key + " -->"
+          prior = gh("api", f"repos/{repo}/issues?state=all&per_page=100",
+                     "--jq", '.[] | select(.pull_request == null and .user.login == "github-actions[bot]") | .body')
+          if marker in prior:
+              summary("\n같은 알림이 이미 있어 Issue를 추가하지 않았습니다.")
+              sys.exit(0)
+          url = gh("issue", "create", "--repo", repo, "--title", title,
+                   "--body", "\n".join(lines) + "\n\n" + marker)
+          if not url.startswith(env["GITHUB_SERVER_URL"] + "/" + repo + "/issues/"):
+              sys.exit("Issues에서 생성 결과를 확인하세요.")
+          summary("\n[생성된 Issue 확인](" + url + ") · 메일 도착 여부는 수신함에서 확인하세요.")
+# END Amazon Rank Alert
