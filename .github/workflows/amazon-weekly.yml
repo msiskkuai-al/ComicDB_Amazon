@@ -1,0 +1,384 @@
+name: Amazon Weekly
+run-name: Amazon Weekly · ${{ github.event_name == 'schedule' && 'collect' || inputs.mode }}
+
+# 목요일 1회 실행. 순위 누락 시 알림 후 종료, 전부 확보하면 남은 시간에 상세정보 수집.
+# HTML 보완과 주간 엑셀·패널 갱신은 로컬에서 수동 실행합니다.
+on:
+  schedule:
+    - cron: '17 9 * * 4'
+      timezone: 'Asia/Seoul'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'check = 읽기 전용 점검 / collect = 목요일 순위 및 가능한 상세정보'
+        type: choice
+        required: true
+        default: check
+        options:
+          - check
+          - collect
+
+permissions:
+  contents: read
+
+concurrency:
+  group: amazon-weekly-ranks
+  cancel-in-progress: false
+
+jobs:
+  rank:
+    if: github.event.repository.private && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      TZ: Asia/Seoul
+      MODE: ${{ github.event_name == 'schedule' && 'collect' || inputs.mode }}
+    outputs:
+      rank_date: ${{ steps.collect.outputs.rank_date }}
+      missing_pages: ${{ steps.collect.outputs.missing_pages }}
+    steps:
+      - name: 마지막 저장과 검증을 위한 15분 남기기
+        shell: bash
+        run: echo "AMZ_DEADLINE=$(( $(date +%s) + 345 * 60 ))" >> "$GITHUB_ENV"
+
+      - name: 저장소 코드 읽기
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: R 설치
+        uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
+        with:
+          r-version: '4.5.3'
+          use-public-rspm: true
+
+      - name: 필수 파일과 라이브러리 준비
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s 2_amazon_top100_collecting.R
+          test -s .github/workflows/amazon-rank-alert.yml
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libssl-dev libxml2-dev libicu-dev
+
+      - name: 수집용 패키지 설치
+        shell: Rscript {0}
+        run: |
+          pkgs <- c("httr","rvest","xml2","stringr","dplyr","jsonlite","tibble",
+                    "googledrive","gargle","openssl","httpuv")
+          install.packages(pkgs, Ncpus = 2L)
+          stopifnot(all(vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)))
+
+      - name: 드라이브 점검 또는 순위와 상세정보 수집
+        id: collect
+        shell: Rscript {0}
+        env:
+          GOOGLE_DRIVE_TOKEN: ${{ secrets.GOOGLE_DRIVE_TOKEN }}
+        run: |
+          # 2번의 설정 및 함수만 가져옵니다. 패키지 설치와 기존 전체 실행부는 실행하지 않습니다.
+          suppressPackageStartupMessages({
+            library(httr); library(rvest); library(stringr); library(dplyr)
+            library(googledrive); library(gargle)
+          })
+          src <- parse("2_amazon_top100_collecting.R", encoding = "UTF-8", keep.source = FALSE)
+          op <- function(x, name) is.call(x) && identical(x[[1L]], as.name(name))
+          first <- which(vapply(src, function(x) op(x,"<-") && identical(x[[2L]],quote(TARGETS)), logical(1)))
+          end <- which(vapply(src, op, logical(1), name = "run_safely"))
+          stopifnot(length(first) == 1L, length(end) == 1L, end == length(src), first < end)
+          for (expr in src[first:(end-1L)]) {
+            if (!op(expr, "<-")) stop("2번 코드의 구조를 확인하세요.")
+            eval(expr, envir = globalenv())
+          }
+          stopifnot(nrow(TARGETS) == 23L, !anyDuplicated(TARGETS$code),
+                    all(grepl("^[A-Z]{2}$",TARGETS$code)), PAGE_SIZE == 50,
+                    identical(REL$amazon_rds, "amazon/amazon_rds"), is.null(DRIVE_LOCAL_PATH),
+                    !TEST_MODE, !USE_CHROME, identical(KST, "Asia/Seoul"))
+          LOCAL_DIR <- tempfile("weekly-")
+          dir.create(LOCAL_DIR, mode = "0700")
+          note <- function(...) {
+            msg <- paste0(...)
+            cat(msg, "\n")
+            cat(msg, "\n\n", file = Sys.getenv("GITHUB_STEP_SUMMARY"), append = TRUE)
+          }
+
+          connect <- function() {
+            secret <- Sys.getenv("GOOGLE_DRIVE_TOKEN")
+            Sys.unsetenv("GOOGLE_DRIVE_TOKEN")
+            if (!nzchar(secret)) stop("저장소에 GOOGLE_DRIVE_TOKEN이 없습니다.")
+            options(googledrive_quiet = TRUE, gargle_oauth_cache = FALSE)
+            cat("::add-mask::", GOOGLE_EMAIL, "\n::add-mask::", DRIVE_FOLDER_ID, "\n", sep = "")
+            tryCatch({
+              token <- unserialize(memDecompress(openssl::base64_decode(secret), "gzip"))
+              stopifnot(inherits(token, "Gargle2.0"),
+                        identical(tolower(token$email), tolower(GOOGLE_EMAIL)),
+                        isTRUE(nzchar(token$credentials$refresh_token, keepNA = TRUE)))
+              token$cache_path <- NULL
+              drive_auth(token = token)
+              root <- drive_get(id = as_id(DRIVE_FOLDER_ID))
+              stopifnot(nrow(root) == 1L, root$name[[1L]] == "Comic_DB")
+            }, error = function(e) stop("공용 계정의 토큰과 Comic_DB 폴더 접근 권한을 확인하세요."))
+            parent <- DRIVE_FOLDER_ID
+            for (part in c("amazon", "amazon_rds")) {
+              kids <- drive_ls(as_id(parent), type = "folder")
+              i <- which(kids$name == part)
+              if (length(i) != 1L) stop("폴더 누락 또는 중복 - ", part)
+              parent <- as.character(kids$id[i])
+            }
+            info <- drive_get(id = as_id(parent))
+            if (!isTRUE(info$drive_resource[[1L]]$capabilities$canAddChildren))
+              stop("amazon_rds에 파일 추가 권한이 없습니다.")
+            DRV$folders[[REL$amazon_rds]] <- parent
+            invisible(remote_ls(REL$amazon_rds))
+          }
+
+          # 같은 이름의 RDS가 둘이면 임의로 덮어쓰지 않습니다.
+          remote_find <- function(rel, name) {
+            x <- remote_ls(rel)
+            hit <- x[x$name == name & !x$folder, , drop = FALSE]
+            if (!nrow(hit)) return(NULL)
+            if (nrow(hit) > 1L || is.na(hit$md5)) stop("드라이브의 파일 중복 또는 체크섬을 확인하세요.")
+            hit
+          }
+
+          rows_at <- function(x, pg) {
+            if (is.null(x)) return(NULL)
+            x[which(x$list_page == pg), , drop = FALSE]
+          }
+          valid <- function(d, pg) {
+            !is.null(d) && nrow(d) == 50L && !anyNA(d$rank) &&
+              setequal(d$rank, seq_len(50L) + (pg-1L)*50L) &&
+              length(d$asin) == 50L && !anyNA(d$asin) &&
+              all(nzchar(trimws(d$asin))) && !anyDuplicated(d$asin)
+          }
+          inspect <- function(x, pg) {
+            current <- rows_at(x, pg)
+            if (!valid(current, pg)) return(FALSE)
+            other <- rows_at(x, 3L-pg)
+            if (pg == 2L && valid(other, 1L) && any(current$asin %in% other$asin)) return(FALSE)
+            TRUE
+          }
+          audit <- function(lists) {
+            rp <- rank_pages_of(lists, TARGETS)
+            stopifnot(nrow(rp) == 46L)
+            for (i in seq_len(nrow(rp))) {
+              good <- inspect(lists[[rp$code[i]]], rp$page[i])
+              rp$status[i] <- if (good) "ok" else "missing"
+            }
+            rp
+          }
+
+          # check에서도 네트워크 없이 검증 규칙을 시험합니다.
+          fixture <- data.frame(rank = 1:100, asin = as.character(1:100), list_page = rep(1:2, each=50))
+          stopifnot(inspect(fixture,1L), inspect(fixture,2L), !inspect(fixture[-50,],1L))
+          fixture$asin[51] <- fixture$asin[1]
+          stopifnot(!inspect(fixture,2L))
+
+          collect <- function(day) {
+            wave <- format(day, "%Y%m%d")
+            rel <- REL$amazon_rds
+            filename <- paste0("amz_lists_", wave, ".rds")
+            path <- pull(rel, filename)
+            lists <- if (is.null(path)) list() else readRDS(path)
+            if (!is.null(path) && !identical(attr(lists, "base_date"), wave))
+              stop("기존 RDS 기준일이 다릅니다.")
+            if (length(lists)) {
+              stopifnot(!is.null(names(lists)), all(names(lists) %in% TARGETS$code),
+                        !anyDuplicated(names(lists)))
+              lists[] <- lapply(lists, with_page_cols)
+            }
+            rp <- audit(lists)
+            if (!is.null(attr(lists, "rank_fixed_at"))) {
+              if (any(rp$status != "ok")) stop("기존 확정 자료에 누락이 있습니다. 원본을 유지합니다.")
+              note(filename, " · 이미 확정된 46페이지를 확인했습니다. 순위는 그대로 유지합니다.")
+              return(lists)
+            }
+
+            save_progress <- function(obj) {
+              local <- local_file(rel, filename)
+              if (!save_cache(obj, local) || !push(rel, filename, guard = TRUE))
+                stop("순위 RDS 동기화 실패. 중복 실행과 드라이브 변경 여부를 확인하세요.")
+            }
+            # 국가별 한 번만 순회합니다. 차단되면 그 국가의 나머지 요청을 중단합니다.
+            for (code in TARGETS$code) {
+              ix <- which(rp$code == code & rp$status != "ok")
+              if (!length(ix)) next
+              if (!live_ok(day)) break
+              tg <- TARGETS[TARGETS$code == code, ]
+              COUNTRY_BLOCKED <<- FALSE
+              for (i in ix) {
+                if (!live_ok(day)) break
+                pg <- rp$page[i]
+                rp$attempts[i] <- rp$attempts[i] + 1L
+                stamp <- kst_now()
+                res <- tryCatch(get_page(rp$url[i], tg$currency, scroll = TRUE), error = function(e) NULL)
+                if (!live_ok(day)) break
+                d <- tryCatch({
+                  if (is.null(res) || res$status != 200) NULL else parse_list_page(res$doc)
+                }, error = function(e) NULL)
+                if (!is.null(d)) d <- d[which(page_of(d$rank) == pg), , drop = FALSE]
+                old <- lists[[code]]
+                prev <- rows_at(old, pg)
+                if (!is.null(d) && nrow(d) > 0L &&
+                    (valid(d, pg) || nrow(d) > NROW(prev))) {
+                  d$list_page <- pg
+                  d$page_collected_at <- stamp
+                  d$rank_source <- "crawler"
+                  combined <- bind_rows(rows_at(old, 3L-pg), d) |> arrange(rank)
+                  lists[[code]] <- finish_country(combined)
+                  rp$collected_at[i] <- stamp
+                  rp$source[i] <- "crawler"
+                }
+                ok <- inspect(lists[[code]], pg)
+                rp$status[i] <- if (ok) "ok" else "missing"
+                rp$last_error[i] <- if (ok) NA_character_ else if (COUNTRY_BLOCKED) "차단" else "누락 또는 중복"
+                cat(code, pg, rp$status[i], "\n")
+                attr(lists, "base_date") <- wave
+                attr(lists, "rank_pages") <- rp
+                save_progress(lists)
+                if (COUNTRY_BLOCKED) break
+                polite_sleep()
+              }
+            }
+
+            # 실제 순위와 ASIN을 재검사하고, 전부 검증된 경우에만 기준 순위를 고정합니다.
+            attr(lists, "base_date") <- wave
+            attr(lists, "rank_pages") <- rp
+            rp <- audit(lists)
+            attr(lists, "rank_pages") <- rp
+            for (code in names(lists))
+              attr(lists[[code]], "complete") <- all(rp$status[rp$code == code] == "ok")
+            if (all(rp$status == "ok")) attr(lists, "rank_fixed_at") <- kst_now()
+            save_progress(lists)
+            remote <- remote_find(rel, filename)
+            if (is.null(remote)) stop("저장 후 드라이브에서 RDS를 찾지 못했습니다.")
+            tmp <- tempfile()
+            remote_download(remote$id, tmp)
+            saved <- readRDS(tmp)
+            stopifnot(identical(md5_of(tmp), md5_of(local_file(rel, filename))),
+                      identical(attr(saved, "base_date"), wave),
+                      identical(audit(saved)$status, rp$status))
+            missing <- with(rp[rp$status != "ok", , drop = FALSE],
+                            if (length(code)) paste(code, page, sep = ":") else character())
+            note("### ", day, " · 순위 ", 46L - length(missing), "/46페이지 확인")
+            note("드라이브에서 다시 내려받아 확인한 파일 — ", filename)
+            if (length(missing)) {
+              note("수동 보완 필요 — ", paste(missing, collapse = ", "))
+              note("한국시간 목요일에 해당 HTML을 보관하세요. 자동 재시도나 HTML 처리는 없습니다.")
+              cat("::warning::순위 일부 누락. 저장한 페이지를 보존하고 알림을 요청합니다.\n")
+            } else note("23개국 1~100위를 확정했습니다. 남은 시간에 상세정보를 수집합니다.")
+            cat("rank_date=", format(day), "\nmissing_pages=",
+                jsonlite::toJSON(missing, auto_unbox = FALSE), "\n", sep = "",
+                file = Sys.getenv("GITHUB_OUTPUT"), append = TRUE)
+            if (length(missing)) NULL else saved
+          }
+
+          # 상세 수집은 2번과 동일한 국가_ASIN 키로 이어받습니다. 차단된 국가는 이번 실행에서 제외합니다.
+          collect_details <- function(lists, day, deadline) {
+            rel <- REL$amazon_rds
+            filename <- paste0("amz_details_", format(day, "%Y%m%d"), ".rds")
+            path <- pull(rel, filename)
+            records <- if (is.null(path)) list() else readRDS(path)
+            stopifnot(is.list(records))
+            if (length(records)) {
+              stopifnot(!is.null(names(records)), !anyDuplicated(names(records)),
+                        all(grepl("^[A-Z]{2}_.+", names(records))))
+            }
+            elapsed <- function() as.numeric(Sys.time()) >= deadline
+            dirty <- 0L
+            added <- 0L
+            blocked <- character()
+            flush_records <- function() {
+              if (dirty == 0L) return()
+              if (!save_cache(records, local_file(rel, filename)) || !push(rel, filename, guard = TRUE))
+                stop("상세 RDS 저장 실패. 드라이브의 마지막 저장본을 확인하세요.")
+              dirty <<- 0L
+              cat("상세 RDS 저장 완료 · 이번 실행 ", added, "건\n")
+            }
+            # 상위 순위부터 각 국가를 순환해 제한 시간 내에 여러 국가의 정보를 확보합니다.
+            queue <- bind_rows(lapply(TARGETS$code, function(code) {
+              x <- lists[[code]]
+              data.frame(code = code, rank = x$rank, asin = x$asin)
+            })) |> arrange(rank)
+            keys <- paste(queue$code, queue$asin, sep = "_")
+            stopifnot(nrow(queue) == 2300L, !anyDuplicated(keys))
+            tryCatch({
+              for (j in seq_len(nrow(queue))) {
+                if (elapsed()) break
+                code <- queue$code[j]
+                key <- keys[j]
+                prev <- records[[key]]
+                if (code %in% blocked || is_done(prev)) next
+                asin <- queue$asin[j]
+                tg <- TARGETS[TARGETS$code == code, ]
+                url <- product_url(tg, asin)
+                COUNTRY_BLOCKED <<- FALSE
+                stamp <- kst_now()
+                res <- get_page(url, tg$currency)
+                if (!is.null(res) && res$status == 404 && isTRUE(tg$en)) {
+                  if (elapsed()) break
+                  url <- sub("/-/en/", "/", url, fixed = TRUE)
+                  res <- get_page(url, tg$currency)
+                }
+                if (COUNTRY_BLOCKED) blocked <- unique(c(blocked, code))
+                if (!is.null(res) && res$status %in% c(200L, 404L)) {
+                  parsed <- tryCatch(parse_product(res$doc), error = function(e) list(has_details = FALSE))
+                  tries <- if (is.null(prev$tries)) 0L else prev$tries
+                  rec <- c(list(code = code, asin = asin, product_url = url,
+                                http_status = res$status, tries = tries + 1L, detail_fetched_at = stamp), parsed)
+                  if (!isTRUE(rec$has_details) && !is.na(or_na(prev$title)))
+                    rec <- utils::modifyList(prev, rec[!is.na(rec)])
+                  records[[key]] <- rec
+                  added <- added + 1L
+                  dirty <- dirty + 1L
+                  if (dirty >= 10L) flush_records()
+                }
+                if (!elapsed()) polite_sleep()
+              }
+            }, finally = flush_records())
+            if (added > 0L) {
+              tmp <- tempfile()
+              remote <- remote_find(rel, filename)
+              if (is.null(remote)) stop("상세 RDS를 찾지 못했습니다.")
+              remote_download(remote$id, tmp)
+              stopifnot(identical(md5_of(tmp), md5_of(local_file(rel, filename))),
+                        identical(names(readRDS(tmp)), names(records)))
+            }
+            done <- sum(vapply(keys, function(k) is_done(records[[k]]), logical(1)))
+            with_info <- sum(vapply(keys, function(k) isTRUE(records[[k]]$has_details), logical(1)))
+            note("### 상세정보 · 이번 실행에서 저장한 응답 ", added, "건")
+            note("상세 필드 있음 ", with_info, "/2300 · 2번 코드로 이어서 시도할 대상 ", 2300L-done, "건")
+            if (added > 0L) note("드라이브 재확인 완료 — ", filename)
+            if (length(blocked)) note("상세 요청 차단 — ", paste(blocked, collapse = ", "))
+            if (elapsed()) note("시간 제한 전에 상세 수집을 중지했습니다.")
+            note("상세정보 미완료는 순위 누락 메일을 보내지 않습니다. 엑셀과 패널은 로컬에서 처리하세요.")
+          }
+
+          mode <- Sys.getenv("MODE")
+          day <- kst_today()
+          if (Sys.getenv("GITHUB_EVENT_NAME") == "schedule" && mode != "collect") stop("예약 모드 오류")
+          if (!mode %in% c("check", "collect")) stop("모드 오류")
+          if (mode == "collect" && wday_num(day) != 4L) stop("순위 수집은 한국시간 목요일에만 가능합니다.")
+          connect()
+          if (mode == "check") {
+            note("읽기 전용 점검 완료 · 23개국 설정, 페이지 검증, 공용 계정 인증, Comic_DB/amazon/amazon_rds 조회 및 파일 추가 권한 확인.")
+            note("실제 수집, 파일 쓰기, 순위 알림은 실행하지 않았습니다.")
+          } else {
+            deadline <- as.numeric(Sys.getenv("AMZ_DEADLINE"))
+            stopifnot(is.finite(deadline))
+            ranks <- collect(day)
+            if (!is.null(ranks)) collect_details(ranks, day, deadline)
+          }
+
+  alert:
+    needs: rank
+    if: >-
+      ${{ !cancelled() && needs.rank.outputs.missing_pages != '' &&
+          needs.rank.outputs.missing_pages != '[]' }}
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/amazon-rank-alert.yml
+    with:
+      rank_date: ${{ needs.rank.outputs.rank_date }}
+      missing_pages: ${{ needs.rank.outputs.missing_pages }}
+# END Amazon Weekly
